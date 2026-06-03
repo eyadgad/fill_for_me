@@ -15,7 +15,7 @@ If a rubric text wraps into multiple lines, shorten or cut half of the text firs
 Install the needed Python packages:
 
 ```powershell
-pip install pyautogui pynput
+pip install pyautogui pynput openpyxl
 ```
 
 Start the program:

@@ -1,9 +1,3 @@
-#!/usr/bin/env python3
-"""Move the real mouse to apply imported rubric scores.
-
-Captures positions, waits 3 seconds, then performs real clicks.
-"""
-
 from __future__ import annotations
 import json
 import sys
@@ -14,7 +8,8 @@ from pathlib import Path
 from typing import Any, Iterable
 import pyautogui
 from pynput import keyboard, mouse
-
+from openpyxl import load_workbook
+   
 CLICK_DELAY_SECONDS = 0.2
 MOVE_DURATION_SECONDS = 0.03
 COUNTDOWN_SECONDS = 3.0
@@ -137,12 +132,7 @@ def load_pair_scores(grok_path: Path, claude_path: Path) -> list[ScoreRow]:
 
 
 def load_excel_rubric(path: Path) -> list[ScoreRow]:
-    try:
-        from openpyxl import load_workbook
-    except ImportError as exc:
-        raise ConfigError(
-            "Missing dependency. Run: py -m pip install pyautogui pynput openpyxl"
-        ) from exc
+
 
     try:
         wb = load_workbook(path, data_only=True)
