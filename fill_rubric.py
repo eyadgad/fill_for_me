@@ -3,24 +3,22 @@ import json
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+
+import numpy as np
 import pyautogui
-from pynput import keyboard, mouse
 from openpyxl import load_workbook
+from pynput import keyboard
    
 CLICK_DELAY_SECONDS = 0.2
 MOVE_DURATION_SECONDS = 0.03
 COUNTDOWN_SECONDS = 3.0
-TOLERANCE_PX = 8.0
-
-CAPTURE_LABELS = (
-    "first row A circle center",
-    "first row B circle center",
-    "second row A circle center",
-    "last row A circle center",
-)
+CAPTURE_KEY = "q"
+MIN_RED_VALUE = 150
+MIN_RED_DOMINANCE = 40
 
 @dataclass(frozen=True)
 class ScoreRow:
@@ -34,11 +32,17 @@ class Point:
     y: float
 
 @dataclass(frozen=True)
-class Calibration:
-    first_a: Point
-    first_b: Point
-    second_a: Point
-    last_a: Point
+class CircleCandidate:
+    center: Point
+    width: int
+    height: int
+    area: int
+
+
+@dataclass(frozen=True)
+class CircleGrid:
+    a_centers: tuple[Point, ...]
+    b_centers: tuple[Point, ...]
 
 @dataclass(frozen=True)
 class ClickTarget:
@@ -196,24 +200,14 @@ def score_summary(rows: list[ScoreRow]) -> str:
     return f"{len(rows)} rules; A/Grok pass clicks: {a}; B/Claude pass clicks: {b}"
 
 
-def parse_calibration(points: list[Point]) -> Calibration:
-    if len(points) != 4:
-        raise ConfigError("Exactly four calibration points are required")
-    return Calibration(points[0], points[1], points[2], points[3])
-
-
-def capture_calibration() -> Calibration:
-
-    mouse_controller = mouse.Controller()
-    captured: list[Point] = []
+def capture_screenshot():
     done = threading.Event()
     cancelled = threading.Event()
 
     print("")
-    print("Capture mode")
-    print("Move the mouse to each requested circle center and press q.")
+    print("Screenshot capture mode")
+    print("Put the browser rubric in the foreground, then press q once.")
     print("Press Esc to cancel.")
-    print(f"Waiting for {CAPTURE_LABELS[0]} ...")
 
     def on_press(key: keyboard.Key | keyboard.KeyCode) -> bool | None:
         if key == keyboard.Key.esc:
@@ -221,14 +215,9 @@ def capture_calibration() -> Calibration:
             done.set()
             return False
         char = getattr(key, "char", None)
-        if char and char.lower() == "q":
-            x, y = mouse_controller.position
-            captured.append(Point(float(x), float(y)))
-            print(f"  captured {len(captured)}/4: ({int(x)}, {int(y)})")
-            if len(captured) >= 4:
-                done.set()
-                return False
-            print(f"Waiting for {CAPTURE_LABELS[len(captured)]} ...")
+        if char and char.lower() == CAPTURE_KEY:
+            done.set()
+            return False
         return None
 
     with keyboard.Listener(on_press=on_press) as listener:
@@ -237,69 +226,250 @@ def capture_calibration() -> Calibration:
 
     if cancelled.is_set():
         raise ConfigError("Capture cancelled")
-    return parse_calibration(captured)
+    try:
+        screenshot = pyautogui.screenshot()
+    except Exception as exc:
+        raise ConfigError(f"Could not capture the screen: {exc}") from exc
+    print("Screenshot captured. Detecting circle centers...")
+    return screenshot
 
 
-def validate_calibration(
-    calibration: Calibration,
-    rule_count: int,
-    tolerance_px: float,
-) -> float:
+def _red_mask(rgb: np.ndarray) -> np.ndarray:
+    red = rgb[:, :, 0].astype(np.int16)
+    green = rgb[:, :, 1].astype(np.int16)
+    blue = rgb[:, :, 2].astype(np.int16)
+    return (
+        (red >= MIN_RED_VALUE)
+        & ((red - green) >= MIN_RED_DOMINANCE)
+        & ((red - blue) >= MIN_RED_DOMINANCE)
+    )
+
+
+def _connected_components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+    """Return (left, top, right, bottom, area) for each 8-connected component."""
+    remaining = mask.copy()
+    components: list[tuple[int, int, int, int, int]] = []
+    height, width = remaining.shape
+
+    for start_y, start_x in np.argwhere(remaining):
+        y = int(start_y)
+        x = int(start_x)
+        if not remaining[y, x]:
+            continue
+        remaining[y, x] = False
+        pending: deque[tuple[int, int]] = deque([(x, y)])
+        left = right = x
+        top = bottom = y
+        area = 0
+
+        while pending:
+            current_x, current_y = pending.pop()
+            area += 1
+            left = min(left, current_x)
+            right = max(right, current_x)
+            top = min(top, current_y)
+            bottom = max(bottom, current_y)
+
+            for next_y in range(max(0, current_y - 1), min(height, current_y + 2)):
+                for next_x in range(max(0, current_x - 1), min(width, current_x + 2)):
+                    if remaining[next_y, next_x]:
+                        remaining[next_y, next_x] = False
+                        pending.append((next_x, next_y))
+
+        components.append((left, top, right, bottom, area))
+    return components
+
+
+def _circle_candidates(screenshot) -> list[CircleCandidate]:
+    rgb = np.asarray(screenshot.convert("RGB"))
+    screen_height, screen_width = rgb.shape[:2]
+    top_offset = int(round(screen_height * 0.05))
+    bottom = int(round(screen_height * 0.95))
+    mask = _red_mask(rgb[top_offset:bottom])
+
+    shortest_side = min(screen_width, screen_height)
+    min_size = max(4, int(round(shortest_side * 0.0035)))
+    max_size = max(22, int(round(shortest_side * 0.03)))
+    candidates: list[CircleCandidate] = []
+
+    for left, top, right, component_bottom, area in _connected_components(mask):
+        width = right - left + 1
+        height = component_bottom - top + 1
+        if not (min_size <= width <= max_size and min_size <= height <= max_size):
+            continue
+        aspect_ratio = width / height
+        fill_ratio = area / (width * height)
+        if not (0.55 <= aspect_ratio <= 1.8 and 0.12 <= fill_ratio <= 1.0):
+            continue
+        candidates.append(
+            CircleCandidate(
+                center=Point((left + right) / 2.0, top_offset + (top + component_bottom) / 2.0),
+                width=width,
+                height=height,
+                area=area,
+            )
+        )
+    return candidates
+
+
+def _cluster_columns(
+    candidates: list[CircleCandidate],
+    tolerance: float,
+) -> list[list[CircleCandidate]]:
+    columns: list[list[CircleCandidate]] = []
+    for candidate in sorted(candidates, key=lambda item: item.center.x):
+        if not columns:
+            columns.append([candidate])
+            continue
+        column_x = sum(item.center.x for item in columns[-1]) / len(columns[-1])
+        if candidate.center.x - column_x <= tolerance:
+            columns[-1].append(candidate)
+        else:
+            columns.append([candidate])
+    return columns
+
+
+def _match_column_rows(
+    left: list[CircleCandidate],
+    right: list[CircleCandidate],
+    tolerance: float,
+) -> list[tuple[CircleCandidate, CircleCandidate]]:
+    left_sorted = sorted(left, key=lambda item: item.center.y)
+    right_sorted = sorted(right, key=lambda item: item.center.y)
+    matches: list[tuple[CircleCandidate, CircleCandidate]] = []
+    right_pos = 0
+
+    for left_item in left_sorted:
+        while (
+            right_pos < len(right_sorted)
+            and right_sorted[right_pos].center.y < left_item.center.y - tolerance
+        ):
+            right_pos += 1
+        if right_pos >= len(right_sorted):
+            break
+        right_item = right_sorted[right_pos]
+        if abs(right_item.center.y - left_item.center.y) <= tolerance:
+            matches.append((left_item, right_item))
+            right_pos += 1
+    return matches
+
+
+def detect_circle_grid(screenshot, rule_count: int) -> CircleGrid:
     if rule_count < 2:
-        raise ConfigError("At least two rules are required for four-point calibration")
+        raise ConfigError("At least two rubric rows are required for automatic circle detection")
 
-    first_a = calibration.first_a
-    first_b = calibration.first_b
-    second_a = calibration.second_a
-    last_a = calibration.last_a
+    candidates = _circle_candidates(screenshot)
+    if not candidates:
+        raise ConfigError(
+            "No red circle candidates were found. Make sure the entire rubric is visible "
+            "and its A/B circles are red when q is pressed."
+        )
 
-    if abs(first_a.y - first_b.y) > tolerance_px:
-        raise ConfigError(
-            "First-row A and B are not horizontally aligned: "
-            f"delta y={abs(first_a.y - first_b.y):.1f}px"
-        )
-    if abs(first_a.x - second_a.x) > tolerance_px:
-        raise ConfigError(
-            "First-row A and second-row A are not vertically aligned: "
-            f"delta x={abs(first_a.x - second_a.x):.1f}px"
-        )
-    if abs(first_a.x - last_a.x) > tolerance_px:
-        raise ConfigError(
-            "First-row A and last-row A are not vertically aligned: "
-            f"delta x={abs(first_a.x - last_a.x):.1f}px"
-        )
-    if last_a.y <= first_a.y:
-        raise ConfigError("Last-row A must be below first-row A")
+    median_size = float(np.median([max(item.width, item.height) for item in candidates]))
+    x_tolerance = max(2.5, median_size * 0.35)
+    y_tolerance = max(3.0, median_size * 0.45)
+    columns = [
+        column
+        for column in _cluster_columns(candidates, x_tolerance)
+        if len(column) >= rule_count
+    ]
 
-    row_step = (last_a.y - first_a.y) / (rule_count - 1)
-    observed_second_step = second_a.y - first_a.y
-    step_tolerance = max(tolerance_px, abs(row_step) * 0.25)
-    if abs(observed_second_step - row_step) > step_tolerance:
+    possible_grids: list[tuple[float, CircleGrid]] = []
+    for left_index, left in enumerate(columns):
+        left_x = float(np.median([item.center.x for item in left]))
+        for right in columns[left_index + 1 :]:
+            right_x = float(np.median([item.center.x for item in right]))
+            column_gap = right_x - left_x
+            if not (median_size * 0.45 <= column_gap <= median_size * 6.0):
+                continue
+
+            matches = _match_column_rows(left, right, y_tolerance)
+            if len(matches) < rule_count:
+                continue
+
+            for start in range(len(matches) - rule_count + 1):
+                sequence = matches[start : start + rule_count]
+                row_y = np.array(
+                    [
+                        (left_item.center.y + right_item.center.y) / 2.0
+                        for left_item, right_item in sequence
+                    ],
+                    dtype=float,
+                )
+                row_step = (row_y[-1] - row_y[0]) / (rule_count - 1)
+                if row_step < max(4.0, median_size * 0.5):
+                    continue
+                expected_y = row_y[0] + np.arange(rule_count) * row_step
+                residuals = np.abs(row_y - expected_y)
+                allowed_residual = max(2.5, row_step * 0.18)
+                if float(np.max(residuals)) > allowed_residual:
+                    continue
+
+                a_centers = tuple(left_item.center for left_item, _ in sequence)
+                b_centers = tuple(right_item.center for _, right_item in sequence)
+                alignment_error = sum(
+                    abs(a.center.y - b.center.y) for a, b in sequence
+                ) / rule_count
+                size_error = float(
+                    np.std(
+                        [
+                            max(item.width, item.height)
+                            for pair in sequence
+                            for item in pair
+                        ]
+                    )
+                )
+                score = float(np.mean(residuals)) + alignment_error + size_error * 0.25
+                possible_grids.append((score, CircleGrid(a_centers, b_centers)))
+
+    if not possible_grids:
+        column_counts = sorted((len(column) for column in columns), reverse=True)
         raise ConfigError(
-            "Second-row A spacing does not match first-to-last spacing: "
-            f"observed {observed_second_step:.1f}px, expected {row_step:.1f}px"
+            f"Found {len(candidates)} red circle-like shape(s), but could not validate "
+            f"a two-column grid with {rule_count} rows. Candidate column counts: "
+            f"{column_counts or 'none'}. Make sure all rubric rows are visible."
         )
-    if row_step < 4:
-        raise ConfigError(f"Computed row spacing is too small: {row_step:.1f}px")
-    return row_step
+
+    possible_grids.sort(key=lambda item: item[0])
+    grid = possible_grids[0][1]
+    first = grid.a_centers[0]
+    last = grid.a_centers[-1]
+    print(
+        f"Detected {rule_count} A/B rows: "
+        f"A x={first.x:.1f}, B x={grid.b_centers[0].x:.1f}, "
+        f"y={first.y:.1f}..{last.y:.1f}"
+    )
+    return grid
 
 
 def build_clicks(
     rows: list[ScoreRow],
-    calibration: Calibration,
-    tolerance_px: float,
+    grid: CircleGrid,
 ) -> list[ClickTarget]:
-    row_step = validate_calibration(calibration, len(rows), tolerance_px)
+    if len(grid.a_centers) != len(rows) or len(grid.b_centers) != len(rows):
+        raise ConfigError("Detected circle count does not match the rubric row count")
+
     clicks: list[ClickTarget] = []
     for pos, row in enumerate(rows):
-        y = int(round(calibration.first_a.y + pos * row_step))
         if row.a_pass:
+            point = grid.a_centers[pos]
             clicks.append(
-                ClickTarget(row_index=row.index, model="A", x=int(round(calibration.first_a.x)), y=y)
+                ClickTarget(
+                    row_index=row.index,
+                    model="A",
+                    x=int(round(point.x)),
+                    y=int(round(point.y)),
+                )
             )
         if row.b_pass:
+            point = grid.b_centers[pos]
             clicks.append(
-                ClickTarget(row_index=row.index, model="B", x=int(round(calibration.first_b.x)), y=y)
+                ClickTarget(
+                    row_index=row.index,
+                    model="B",
+                    x=int(round(point.x)),
+                    y=int(round(point.y)),
+                )
             )
     return clicks
 
@@ -365,6 +535,22 @@ def run_clicks(
 
 def select_rubric_path() -> Path:
     script_dir = Path(__file__).resolve().parent
+    ds_raw = input("Enter DS number (e.g., 6 or DS006): ").strip()
+
+    if ds_raw:
+        ds_digits = "".join(ch for ch in ds_raw if ch.isdigit())
+        if ds_digits:
+            ds_folder = f"DS{int(ds_digits):03d}"
+            ds_path = script_dir / ds_folder
+            ds_rubric = ds_path / "Rubric.json"
+            if ds_rubric.exists():
+                print(f"Using rubric file: {ds_rubric}")
+                return ds_rubric
+            print(
+                f"{ds_folder} not found with Rubric.json under {script_dir}. "
+                "Opening file browser..."
+            )
+
     simple_candidates = [
         script_dir / "Rubric.json",
         script_dir / "Rubric.xlsx",
@@ -406,15 +592,19 @@ def select_rubric_path() -> Path:
 
 def main() -> int:
     if len(sys.argv) > 1:
-        print("This script does not use command-line arguments. Just run it and choose the JSON file.")
+        print(
+            "This script does not use command-line arguments. "
+            "Just run it and choose the rubric file."
+        )
 
     try:
         rubric_path = select_rubric_path()
         rows = load_selected_rubric(rubric_path)
         print(score_summary(rows))
 
-        calibration = capture_calibration()
-        clicks = build_clicks(rows, calibration, TOLERANCE_PX)
+        screenshot = capture_screenshot()
+        grid = detect_circle_grid(screenshot, len(rows))
+        clicks = build_clicks(rows, grid)
         preview_clicks(clicks, CLICK_DELAY_SECONDS)
 
         run_clicks(clicks, CLICK_DELAY_SECONDS, MOVE_DURATION_SECONDS, COUNTDOWN_SECONDS)
