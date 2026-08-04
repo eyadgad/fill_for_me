@@ -4,11 +4,17 @@ This Python file reads the rubric scores from the selected rubric file, and clic
 
 It expects the target page to start with all circles red/fail. It only clicks the circles that should become green/pass.
 
-## Run
+## Usage
+Install the needed Python packages:
 
 ```powershell
-pip install numpy pyautogui pynput openpyxl
-python .\fill_rubric.py
+pip install pyautogui pynput openpyxl
+```
+
+Start the program:
+
+```powershell
+py .\fill_rubric.py
 ```
 
 1. Select a `.json`, `.xlsx`, or `.xlsm` rubric in the file picker.
